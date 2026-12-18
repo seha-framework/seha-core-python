@@ -13,7 +13,7 @@ import time
 from . import app, assay, i18n, auth, config, contract, cut, data, deposits, emit, keys, strata, toml, vault
 from .i18n import t
 
-VERSION = "0.1.0"
+VERSION = "0.1.1"
 _EMAIL = re.compile(r"\A[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+\Z")
 _SCOPE = re.compile(r"\A[a-z][a-z0-9_]*:[a-z][a-z0-9_]*\Z")
 
@@ -676,6 +676,7 @@ CUT_USAGE = """usage:
   lode cut handler <id>
   lode cut model <name> --field name:type[:option...] [--field ...]
   lode cut model <name> --sync
+  lode cut account --field name:type[:option...] [--field ...]
   lode cut controller <resource> [--model m] [--page] [--path /...] [--access public|session|scope]
                 [--reason "..."] [--write-reason "..."] [--actions index,show,create,update,delete]"""
 
@@ -702,6 +703,18 @@ def cmd_cut(root, args):
         if not typed.is_python_project(root):
             raise Fail(i18n.gofmt(t("typed model code: this core writes it for %s projects only"), "Python"))
         out("  " + typed.write(root, s, args[1]))
+        return
+    if args[0] == "account" or (args[0] == "model" and args[1:2] == ["account"]):
+        rest = args[1:] if args[0] == "account" else args[2:]
+        if not rest or len(rest) % 2 or any(rest[i] != "--field" for i in range(0, len(rest), 2)):
+            raise Fail(t(CUT_USAGE))
+        try:
+            files = cut.account(root, rest[1::2])
+        except Exception as e:  # noqa: BLE001 - reported with the undo
+            raise Fail(t("nothing was changed\n  ") + str(e).replace("\n", "\n  "))
+        for f in files:
+            out("  " + f)
+        out(t("Then: ./lode strata:lay"))
         return
     if args[0] == "model":
         rest = args[2:]

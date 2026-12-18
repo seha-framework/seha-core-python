@@ -244,7 +244,7 @@ def parse_field(spec):
         raise CutError(t("field %q: name:type expected").replace("%q", _str(spec)))
     f = {"name": parts[0], "type": parts[1]}
     for o in parts[2:]:
-        if o in ("required", "unique", "secret", "readonly", "index"):
+        if o in ("required", "unique", "secret", "readonly", "index", "public"):
             f[o] = True
         elif f["type"] == "int" and ".." in o:
             lo, _, hi = o.partition("..")
@@ -280,10 +280,51 @@ def model_toml(name, fields):
             b += "values = [%s]\n" % ", ".join(_str(v) for v in f["values"])
         if f.get("model"):
             b += "model = %s\n" % _str(f["model"])
-        for o in ("required", "unique", "secret", "readonly", "index"):
+        for o in ("required", "unique", "secret", "readonly", "index", "public"):
             if f.get(o):
                 b += "%s = true\n" % o
     return b
+
+
+def account(root, specs, now=None):
+    """Adds columns to contract/account.toml and writes their stratum. Nothing
+    is written if a field is refused."""
+    import datetime
+    from .model import Model, ModelSet, load_account, parse_account
+    now = now or datetime.datetime.now(datetime.timezone.utc)
+    current = load_account(root)
+    fields = [parse_field(s) for s in specs]
+    full = model_toml("account", [_field_dict(f) for f in current] + fields)
+    body = "# Columns added to the account; public = true lets a relation show them.\n"
+    if "\n[[field]]" in full:
+        body += full[full.index("\n[[field]]"):]
+    parse_account(body)
+    added = Model({"model": "account", "table": "accounts", "key": "uuid", "field": fields})
+    sid = now.astimezone(datetime.timezone.utc).strftime("%Y%m%d_%H%M%S") + "_account_columns"
+    files = ["contract/account.toml", "data/strata/%s/strata.toml" % sid]
+    s = ModelSet()
+    s["account"] = added
+    j = _Journal(root)
+    try:
+        (j.rewrite if current else j.create)(files[0], body)
+        j.create(files[1], s.account_stratum_toml(sid))
+        return files
+    except BaseException:
+        j.undo()
+        raise
+
+
+def _field_dict(f):
+    d = {"name": f.name, "type": f.type}
+    for k in ("length", "max_length", "values", "model"):
+        if getattr(f, k):
+            d[k] = getattr(f, k)
+    if f.min is not None:
+        d["min"], d["max"] = f.min, f.max
+    for o in ("required", "unique", "secret", "readonly", "index", "public"):
+        if getattr(f, o):
+            d[o] = True
+    return d
 
 
 def model(root, name, specs, now=None):

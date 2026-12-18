@@ -7,7 +7,8 @@ behaviour, served by the repository of the resource's model."""
 import importlib.util
 import os
 
-from . import data
+from . import data, vein
+from . import model as mdl
 from .contract import ACTIONS
 from .i18n import t
 from .repo import DEFAULT_LIMIT, Repo
@@ -71,6 +72,16 @@ def mount(gw, directory, cursor_key=None, db=None):
             if callable(getattr(mod, a, None)) and a not in rs["actions"]:
                 errs.append(t("resource %s: action %s has code but is not declared") % (name, a))
         repo = []
+        with_, seams = rs.get("with", []), rs.get("seams", [])
+        owner = c.models[rs["model"]].unit
+        if (with_ or seams) and owner and owner != me:
+            errs.append(t("resource %s: with and seam need a model of this unit") % name)
+            continue
+        try:
+            params = vein.seam_params(c.models, c.models[rs["model"]], seams)
+        except mdl.ModelError as e:
+            errs.append(t("resource %s: %w").replace("%w", "%s") % (name, e))
+            continue
         for a in rs["actions"]:
             fn = getattr(mod, a, None)
             if callable(fn):
@@ -94,13 +105,13 @@ def mount(gw, directory, cursor_key=None, db=None):
                     repo.append(Repo(c.models, model, (db or data.shared)(), cursor_key))
                 return repo[0]
 
-            gw.handle(name + "." + a, _default(a, get_repo, c.models[rs["model"]].key == "serial"))
+            gw.handle(name + "." + a, _default(a, get_repo, c.models[rs["model"]].key == "serial", with_, seams, params))
     for n in sorted(set(mods) - {rs["name"] for rs in c.resources}):
         errs.append(t("controller %s: no such resource in contract/routes.toml") % n)
     gw._reg_errors.extend(errs)
 
 
-def _default(action, repo, serial):
+def _default(action, repo, serial, with_=(), seams=(), params=None):
     def ident(call):
         v = call.params.get("id", "")
         return int(v) if serial else v
@@ -110,11 +121,18 @@ def _default(action, repo, serial):
             q = dict(call.query or {})
             o = {"cursor": q.pop("cursor", ""), "order": q.pop("order", ""), "desc": bool(q.pop("desc", False)),
                  "limit": q.pop("limit", DEFAULT_LIMIT)}
-            rows, nxt = repo().list(q, o["order"], o["desc"], o["cursor"], o["limit"])
+            args = {k: q.pop(k) for k in list(q) if k in (params or {})}
+            if with_ or seams:
+                rows, nxt = repo().list(q, o["order"], o["desc"], o["cursor"], o["limit"],
+                                        with_=list(with_), seams=list(seams), args=args)
+            else:
+                rows, nxt = repo().list(q, o["order"], o["desc"], o["cursor"], o["limit"])
             call.paginate(nxt, o["limit"])
             return {"items": rows}
         return index
     if action == "show":
+        if with_:
+            return lambda call: repo().find_with(ident(call), list(with_))
         return lambda call: repo().find(ident(call))
     if action == "create":
         return lambda call: repo().create(call.input_dict())

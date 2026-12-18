@@ -4,16 +4,16 @@ import json
 import os
 import re
 
-from . import toml
+from . import toml, vein
 from .i18n import t as tr
 
 _NAME = re.compile(r"\A[a-z][a-z0-9_]{0,62}\Z")
 _RESERVED = {"id", "created_at", "updated_at"}
 _TYPES = {"string", "text", "int", "bool", "timestamp", "enum", "ref"}
 _ON_DELETE = {"restrict", "cascade", "set_null"}
-_MODEL_KEYS = {"model", "table", "key", "timestamps", "order", "filter", "unit", "verified_by", "field"}
+_MODEL_KEYS = {"model", "table", "key", "timestamps", "order", "filter", "unit", "verified_by", "field", "has", "seam"}
 _FIELD_KEYS = {"name", "type", "length", "min_length", "max_length", "pattern", "min", "max", "values",
-               "model", "on_delete", "required", "unique", "default", "secret", "readonly", "index"}
+               "model", "on_delete", "required", "unique", "default", "secret", "readonly", "index", "public"}
 TEXT_MAX = 65535
 KINDS = ["", "create", "update", "list", "deleted", "query", "delete"]
 _QUERY_NAMES = {"cursor", "limit", "order", "desc"}
@@ -46,6 +46,7 @@ class Field:
         self.secret = _bool(d.get("secret", False))
         self.readonly = _bool(d.get("readonly", False))
         self.index = _bool(d.get("index", False))
+        self.public = _bool(d.get("public", False))
 
     def validate(self):
         if not isinstance(self.name, str) or not _NAME.match(self.name) or self.name in _RESERVED \
@@ -135,6 +136,8 @@ class Model:
         self.unit = d.get("unit", "")
         self.verified_by = d.get("verified_by", "")
         self.fields = [Field(f) for f in d.get("field", [])]
+        self.has = [vein.Has(h) for h in d.get("has", []) if isinstance(h, dict)]
+        self.seams = [vein.Seam(x) for x in d.get("seam", []) if isinstance(x, dict)]
 
     def field(self, name):
         for f in self.fields:
@@ -162,6 +165,8 @@ class Model:
                 f.validate()
             except ModelError as e:
                 errs.append(tr("field %s: %w").replace("%w", "%s") % (f.name, e))
+            if f.public:
+                errs.append(tr("field %s: public is accepted only in contract/account.toml") % f.name)
             if f.name in seen:
                 errs.append(tr("field %s: declared twice") % f.name)
             seen.add(f.name)
@@ -194,6 +199,13 @@ def parse(src):
         if not isinstance(f, dict):
             raise ModelError(tr("at least one [[field]] is required"))
         unknown += ["field." + k for k in sorted(set(f) - _FIELD_KEYS)]
+    for table, allowed in (("has", {"name", "model", "by", "order", "limit"}), ("seam", {"name", "where"})):
+        lst = d.get(table, [])
+        if not isinstance(lst, list):
+            unknown.append(table)
+            continue
+        for x in lst:
+            unknown += [table + "." + k for k in (sorted(set(x) - allowed) if isinstance(x, dict) else [""])]
     if unknown:
         raise ModelError(tr("unknown keys: %s") % ", ".join(unknown))
     m = Model(d)
@@ -202,10 +214,13 @@ def parse(src):
 
 
 class ModelSet(dict):
+    account_fields = []
+
     @classmethod
     def load(cls, root):
         d = os.path.join(root, "contract", "models")
         s = cls()
+        s.account_fields = load_account(root)
         if not os.path.isdir(d):
             return s
         errs = []
@@ -254,6 +269,11 @@ class ModelSet(dict):
         for n in sorted(self):
             if visit(n):
                 raise ModelError(tr('model %s: cycle of on_delete = "cascade" references') % n)
+        errs = []
+        for n in sorted(self):
+            errs += vein.check_vein(self, self[n], _NAME, _RESERVED)
+        if errs:
+            raise ModelError("\n".join(errs))
 
     def _key_schema(self, target):
         m = self.get(target)
@@ -293,6 +313,9 @@ class ModelSet(dict):
         m = self.get(name)
         if m is None:
             raise ModelError(tr("unknown model %q").replace("%q", json.dumps(name)))
+        if "+" in kind:
+            base, _, rest = kind.partition("+")
+            return vein.vein_schema(self, name, base, rest.split("+"))
         sid = ref(name, kind)
         if kind == "":
             props, required = {"id": self._key_schema(name)}, ["id"]
@@ -401,20 +424,26 @@ class ModelSet(dict):
             seen = set()
             for want in self.columns(name):
                 seen.add(want["name"])
-                got = t.get(want["name"])
-                if got is None:
-                    out.append({"model": name, "column": want["name"], "kind": "missing"})
-                    continue
-                ref = want["ref"] + ".id" if want.get("ref") else ""
-                primary = bool(got.get("primary"))
-                if (got.get("type") != want["type"] or (got.get("length") or 0) != (want.get("length") or 0)
-                        or primary != bool(want.get("primary")) or bool(got.get("unique")) != bool(want.get("unique"))
-                        or (bool(got.get("nullable")) and not primary) != bool(want.get("nullable"))
-                        or (got.get("references") or "") != ref
-                        or (ref and (got.get("on_delete") or "restrict") != (want.get("on_delete") or "restrict"))):
-                    out.append({"model": name, "column": want["name"], "kind": "differs"})
+                d = _column_disagrees(name, want, t)
+                if d:
+                    out.append(d)
             for c in sorted(set(t) - seen):
                 out.append({"model": name, "column": c, "kind": "extra"})
+        if self.account_fields:
+            t = tables.get("accounts")
+            if sql_only or by_sql.get("accounts"):
+                out.append({"model": "account", "kind": "sql", "table": "accounts"})
+            elif t is None:
+                out.append({"model": "account", "kind": "no_table", "table": "accounts"})
+            else:
+                view = ModelSet()
+                acc = Model({"model": "account", "table": "accounts", "key": "uuid"})
+                acc.fields = list(self.account_fields)
+                view["account"] = acc
+                for want in view.columns("account")[1:]:
+                    d = _column_disagrees("account", want, t)
+                    if d:
+                        out.append(d)
         return out
 
     def check_strata(self, strata):
@@ -433,6 +462,24 @@ class ModelSet(dict):
             else:
                 msgs.append(tr("model %s: column %s of the strata is not in the model") % (d["model"], d["column"]))
         return msgs
+
+    def account_stratum_toml(self, sid):
+        out = ["# Generated by lode cut account from contract/account.toml.\n",
+               "id          = %s\ndescription = %s\nreversible  = true\n" % (_q(sid), _q("Account columns"))]
+        for c in self.columns("account"):
+            if c["name"] == "id":
+                continue
+            parts = ["name = " + _q(c["name"]), "type = " + _q(c["type"])]
+            if c.get("length"):
+                parts.append("length = %d" % c["length"])
+            if c.get("nullable"):
+                parts.append("nullable = true")
+            if c.get("secret"):
+                parts.append("secret = true")
+            if c.get("default") is not None:
+                parts.append("default = " + _toml_value(c["default"]))
+            out.append("\n[[op]]\nadd_column = %s\ncolumn = { %s }\n" % (_q("accounts"), ", ".join(parts)))
+        return "".join(out)
 
     def stratum_toml(self, name, sid):
         m = self[name]
@@ -477,6 +524,21 @@ def _toml_value(v):
     return str(v)
 
 
+def _column_disagrees(model, want, t):
+    got = t.get(want["name"])
+    if got is None:
+        return {"model": model, "column": want["name"], "kind": "missing"}
+    ref = want["ref"] + ".id" if want.get("ref") else ""
+    primary = bool(got.get("primary"))
+    if (got.get("type") != want["type"] or (got.get("length") or 0) != (want.get("length") or 0)
+            or primary != bool(want.get("primary")) or bool(got.get("unique")) != bool(want.get("unique"))
+            or (bool(got.get("nullable")) and not primary) != bool(want.get("nullable"))
+            or (got.get("references") or "") != ref
+            or (ref and (got.get("on_delete") or "restrict") != (want.get("on_delete") or "restrict"))):
+        return {"model": model, "column": want["name"], "kind": "differs"}
+    return None
+
+
 def ref(model, kind):
     return "model:" + model if kind == "" else "model:%s.%s" % (model, kind)
 
@@ -485,10 +547,70 @@ def parse_ref(r):
     """Splits "model:post.create" into ("post", "create"), or returns None."""
     if not isinstance(r, str) or not r.startswith("model:"):
         return None
-    model, _, kind = r[len("model:"):].partition(".")
+    main, plus, extra = r[len("model:"):].partition("+")
+    model, _, kind = main.partition(".")
+    if plus:
+        if kind not in ("", "list", "query"):
+            return None
+        prev = ""
+        for x in extra.split("+"):
+            if not _NAME.match(x) or x <= prev:
+                return None
+            prev = x
     if kind in KINDS and _NAME.match(model):
-        return model, kind
+        return model, kind + ("+" + extra if plus else "")
     return None
+
+
+_ACCOUNT_RESERVED = {"id", "email", "password_hash", "scopes", "disabled"}
+
+
+def load_account(root):
+    """The fields contract/account.toml adds to accounts."""
+    p = os.path.join(root, "contract", "account.toml")
+    if not os.path.isfile(p):
+        return []
+    with open(p, encoding="utf-8") as fh:
+        src = fh.read()
+    try:
+        return parse_account(src)
+    except ModelError as e:
+        raise ModelError(tr("contract/account.toml: %w").replace("%w", "%s") % e) from None
+
+
+def parse_account(src):
+    try:
+        d = toml.loads(src)
+    except toml.TomlError as e:
+        raise ModelError(str(e)) from None
+    unknown = sorted(set(d) - {"field"})
+    for f in d.get("field", []) if isinstance(d.get("field"), list) else []:
+        unknown += ["field." + k for k in sorted(set(f) - _FIELD_KEYS)] if isinstance(f, dict) else []
+    if unknown:
+        raise ModelError(tr("unknown keys: %s") % ", ".join(sorted(unknown)))
+    errs, seen, fields = [], set(), []
+    for raw in d.get("field", []):
+        f = Field(raw)
+        fields.append(f)
+        if f.name in _ACCOUNT_RESERVED:
+            errs.append(tr("field %s: reserved by the account") % f.name)
+        elif f.type == "ref":
+            errs.append(tr("field %s: an account field cannot be a ref") % f.name)
+        elif f.public and (f.secret or f.unique):
+            errs.append(tr("field %s: a public field cannot be secret or unique") % f.name)
+        elif f.required and f.default is None:
+            errs.append(tr("field %s: a required account field needs a default") % f.name)
+        elif f.name in seen:
+            errs.append(tr("field %s: declared twice") % f.name)
+        else:
+            seen.add(f.name)
+            try:
+                f.validate()
+            except ModelError as e:
+                errs.append(tr("field %s: %w").replace("%w", "%s") % (f.name, e))
+    if errs:
+        raise ModelError("\n".join(errs))
+    return fields
 
 
 def canonical(v):

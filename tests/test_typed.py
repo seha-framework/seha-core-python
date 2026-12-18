@@ -1,6 +1,7 @@
 """Typed model code (app/models/) on the shared case of spec/conformance/typed."""
 
 import dataclasses
+import inspect
 import datetime
 import json
 import os
@@ -28,6 +29,8 @@ class TypedShared(unittest.TestCase):
             f.write('[project]\nname = "demo"\nlang = "python"\n')
         with open(CASES, encoding="utf-8") as f:
             self.c = json.load(f)
+        with open(os.path.join(self.root, "contract", "account.toml"), "w", encoding="utf-8") as f:
+            f.write(self.c["account"])
         for name, body in self.c["models"].items():
             with open(os.path.join(self.root, "contract", "models", name + ".toml"), "w", encoding="utf-8") as f:
                 f.write(body)
@@ -50,8 +53,15 @@ class TypedShared(unittest.TestCase):
             cls = ns[want["shape"]["type"]]
             self.assertEqual(ns["TABLE"], want["shape"]["table"])
             fields = {f.name: f for f in dataclasses.fields(cls)}
-            hints = typing.get_type_hints(cls, ns)
-            self.assertEqual(set(fields), {f["name"] for f in want["shape"]["fields"]})
+            hints = {k: eval(v, ns) if isinstance(v, str) else v  # noqa: S307 - generated annotations
+                     for k, v in cls.__annotations__.items() if k not in {r["name"] for r in want["shape"]["relations"]}}
+            self.assertEqual(set(fields), {f["name"] for f in want["shape"]["fields"]} |
+                             {r["name"] for r in want["shape"]["relations"]})
+            for r in want["shape"]["relations"]:
+                self.assertIsNone(fields[r["name"]].default, r["name"])
+            for s in want["shape"]["seams"]:
+                fn = ns["%s_seam_%s" % (name, s["name"])]
+                self.assertEqual(list(inspect.signature(fn).parameters), [p["name"] for p in s["params"]])
             for f in want["shape"]["fields"]:
                 t = PY[f["kind"]]
                 self.assertEqual(hints[f["name"]], typing.Optional[t] if f["optional"] else t, f["name"])

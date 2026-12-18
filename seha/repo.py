@@ -9,6 +9,7 @@ import json
 import os
 import re
 
+from . import vein
 from .unit import UnitError
 
 DEFAULT_LIMIT = 50
@@ -80,6 +81,38 @@ def _q(name):
     return '"%s"' % name
 
 
+_SEAM_SQL = {"eq": "=", "ne": "!=", "lt": "<", "le": "<=", "gt": ">", "ge": ">="}
+
+
+def _match_key(v):
+    return "s" + v.lower() if isinstance(v, str) else "n" + json.dumps(v)
+
+
+def _keys(rows, col):
+    """Distinct non-null values of col, sorted."""
+    seen = {}
+    for row in rows:
+        v = row.get(col)
+        if v is None:
+            continue
+        if isinstance(v, str):
+            v = v.lower()
+        seen.setdefault(_match_key(v), v)
+    vals = list(seen.values())
+    if all(isinstance(v, int) and not isinstance(v, bool) for v in vals):
+        return sorted(vals)
+    return sorted(vals, key=str)
+
+
+def _bind(typ, v):
+    if isinstance(v, list):
+        return [_bind(typ, x) for x in v]
+    if typ == "timestamp" and isinstance(v, str):
+        t = parse_time(v)
+        return stamp(t) if t else v
+    return v
+
+
 class Repo:
     """The repository of one model."""
 
@@ -89,6 +122,7 @@ class Repo:
             raise ValueError("unknown model " + name)
         if len(cursor_key) < 32:
             raise ValueError("cursor key: 32 bytes at least")
+        self.models = models
         self.m, self.name, self.db, self.key = m, name, db, bytes(cursor_key)
         self.serial = m.key == "serial"
         self.now = lambda: datetime.datetime.now(datetime.timezone.utc)
@@ -179,7 +213,7 @@ class Repo:
             raise _invalid("/cursor", "cursor")
         return c
 
-    def list(self, filter=None, order="", desc=False, cursor="", limit=0):
+    def list(self, filter=None, order="", desc=False, cursor="", limit=0, with_=None, seams=None, args=None):
         """A page of rows and the cursor of the next one ("" on the last page)."""
         order = order or "id"
         if order != "id" and order not in self.m.order:
@@ -193,6 +227,16 @@ class Repo:
                 raise _invalid("/" + k, "unknown_field")
             conds.append("%s = ?" % _q(k))
             params.append(filter[k])
+        self._check_with(with_ or [])
+        for col, sop, v in self._apply_seams(seams or [], args or {}):
+            if sop == "null":
+                conds.append(_q(col) + (" IS NULL" if v is True else " IS NOT NULL"))
+            elif sop == "in":
+                conds.append("%s IN (%s)" % (_q(col), ", ".join("?" * len(v))))
+                params += list(v)
+            else:
+                conds.append("%s %s ?" % (_q(col), _SEAM_SQL[sop]))
+                params.append(v)
         op, direction = (">", "ASC") if not desc else ("<", "DESC")
         if cursor:
             c = self._open(cursor, order, desc)
@@ -219,7 +263,120 @@ class Repo:
             rows = rows[:limit]
             last = rows[-1]
             nxt = self.sign({"m": self.name, "o": order, "d": desc, "v": last.get(order), "k": last.get("id")})
+        self.load(rows, with_ or [])
         return rows, nxt
+
+    def find_with(self, id, with_):
+        """find followed by load."""
+        row = self.find(id)
+        if with_:
+            self.load([row], with_)
+        return row
+
+    def load(self, rows, with_):
+        """Adds the named relations to rows: one query per relation, whatever
+        the number of rows, relations in name order."""
+        bel = vein.belongs(self.m)
+        for name in self._check_with(with_):
+            if name in bel:
+                self._load_belongs(rows, name, bel[name])
+            else:
+                self._load_has(rows, vein.has_named(self.m, name))
+
+    def _check_with(self, with_):
+        names = sorted(with_)
+        bel = vein.belongs(self.m)
+        for i, name in enumerate(names):
+            if i > 0 and names[i - 1] == name:
+                raise _invalid("/with", "unique")
+            f = bel.get(name)
+            if f is not None and f.model == "account" and vein.account_view(self.models) is not None:
+                continue
+            if f is not None and (f.model == "account" or f.model not in self.models
+                                  or self.models[f.model].unit != self.m.unit):
+                f = None
+            if f is None and vein.has_named(self.m, name) is None:
+                raise _invalid("/with", "enum")
+        return names
+
+    def _child(self, name):
+        c = Repo(self.models, name, self.db, self.key)
+        c.now, c.new_id = self.now, self.new_id
+        return c
+
+    def _load_belongs(self, rows, name, f):
+        ids = _keys(rows, f.name)
+        if not ids:
+            return
+        if f.model == "account":
+            s = type(self.models)()
+            s["account"] = vein.account_view(self.models)
+            c = Repo(s, "account", self.db, self.key)
+        else:
+            c = self._child(f.model)
+        sql = c._select + ' WHERE "id" IN (%s) ORDER BY "id" ASC' % ", ".join("?" * len(ids))
+        found = {}
+        for raw in c._select_rows(sql, ids):
+            r = c._row(raw)
+            found[_match_key(r.get("id"))] = r
+        for row in rows:
+            v = row.get(f.name)
+            if v is not None and _match_key(v) in found:
+                row[name] = found[_match_key(v)]
+
+    def _load_has(self, rows, h):
+        for row in rows:
+            row[h.name] = []
+        ids = _keys(rows, "id")
+        if not ids:
+            return
+        c = self._child(h.model)
+        cols = ", ".join(_q(x) for x in c.cols)
+        order = _q(h.order) + " ASC" + (', "id" ASC' if h.order != "id" else "")
+        by = _q(h.by)
+        sql = ("SELECT %s FROM (SELECT %s, ROW_NUMBER() OVER (PARTITION BY %s ORDER BY %s) AS \"seha_rank\" FROM %s"
+               " WHERE %s IN (%s)) AS \"seha_part\" WHERE \"seha_rank\" <= %d ORDER BY %s ASC, \"seha_rank\" ASC") % (
+            cols, cols, by, order, _q(c.m.table), by, ", ".join("?" * len(ids)), h.limit, by)
+        by_parent = {}
+        for raw in c._select_rows(sql, ids):
+            r = c._row(raw)
+            by_parent.setdefault(_match_key(r.get(h.by)), []).append(r)
+        for row in rows:
+            k = _match_key(row.get("id"))
+            if k in by_parent:
+                row[h.name] = by_parent[k]
+
+    def _apply_seams(self, names, args):
+        """Checks the seams and their arguments; the conditions to add."""
+        from .model import ModelError
+        if not names and not args:
+            return []
+        names = sorted(names)
+        for i, n in enumerate(names):
+            if (i > 0 and names[i - 1] == n) or vein.seam_named(self.m, n) is None:
+                raise _invalid("/seam", "enum")
+        try:
+            params = vein.seam_params(self.models, self.m, names)
+        except ModelError:
+            raise _invalid("/seam", "enum") from None
+        extra = sorted(k for k in args if k not in params)
+        if extra:
+            raise _invalid("/" + extra[0], "unknown_field")
+        values = {}
+        for k, c in params.items():
+            if k not in args:
+                raise _invalid("/" + k, "required")
+            f, _ = vein.column(self.m, c.field)
+            try:
+                values[k] = vein.cond_value(self.models, self.m, f, c.field, c.op, args[k])
+            except ModelError:
+                raise _invalid("/" + k, "type") from None
+        out = []
+        for n in names:
+            for c in vein.seam_conds(self.models, self.m, vein.seam_named(self.m, n)):
+                v = values[c.param] if c.param else c.value
+                out.append((c.field, c.op, _bind(self.types.get(c.field, ""), v)))
+        return out
 
     def _values(self, inp, fixed, create):
         vals = {}

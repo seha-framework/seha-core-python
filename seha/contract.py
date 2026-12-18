@@ -96,7 +96,17 @@ def _parse_path(path, params, view):
     return segs
 
 
-RESOURCE_KEYS = {"name", "model", "path", "access", "public_reason", "public_write_reason", "scopes", "rate", "actions"}
+RESOURCE_KEYS = {"name", "model", "path", "access", "public_reason", "public_write_reason", "scopes", "rate", "actions", "with", "seam"}
+
+
+def _suffix(names):
+    """"+a+b" for the sorted, distinct names; None when a name repeats."""
+    if not isinstance(names, list):
+        return None
+    s = sorted(str(x) for x in names)
+    if len(set(s)) != len(s):
+        return None
+    return "+" + "+".join(s) if s else ""
 ACTIONS = ["index", "show", "create", "update", "delete"]
 _RESOURCE = re.compile(r"\A[a-z][a-z0-9_]*\Z")
 
@@ -132,6 +142,13 @@ def _expand(rs, models):
     for a in scopes:
         if a not in want:
             raise ContractError(tr("scopes.%s: no such action") % a)
+    rels, seams = _suffix(rs.get("with", [])), _suffix(rs.get("seam", []))
+    if rels is None or seams is None:
+        raise ContractError(tr("with and seam: repeated name"))
+    if rels and "index" not in want and "show" not in want:
+        raise ContractError(tr("with needs the index or show action"))
+    if seams and "index" not in want:
+        raise ContractError(tr("seam needs the index action"))
     id_param = {"id": "int" if m.key == "serial" else "uuid"}
     access, reason = rs.get("access", ""), rs.get("public_reason", "")
     out = []
@@ -144,9 +161,10 @@ def _expand(rs, models):
         if "rate" in rs:
             r["rate"] = rs["rate"]
         if a == "index":
-            r.update(method="GET", path=path, query=mdl.ref(model_name, "query"), output=mdl.ref(model_name, "list"))
+            r.update(method="GET", path=path, query=mdl.ref(model_name, "query") + seams,
+                     output=mdl.ref(model_name, "list") + rels)
         elif a == "show":
-            r.update(method="GET", path=path + "/{id}", params=dict(id_param), output=mdl.ref(model_name, ""))
+            r.update(method="GET", path=path + "/{id}", params=dict(id_param), output=mdl.ref(model_name, "") + rels)
         elif a == "create":
             r.update(method="POST", path=path, input=mdl.ref(model_name, "create"), output=mdl.ref(model_name, ""))
         elif a == "update":
@@ -340,7 +358,8 @@ class Contract:
             try:
                 routes += _expand(rs, c.models)
                 c.resources.append({"name": rs["name"], "model": rs["model"], "page": not is_api_path(rs["path"]),
-                                    "actions": [a for a in ACTIONS if a in rs["actions"]]})
+                                    "actions": [a for a in ACTIONS if a in rs["actions"]],
+                                    "with": sorted(rs.get("with", [])), "seams": sorted(rs.get("seam", []))})
             except ContractError as e:
                 errs.append(tr("resource %s: %w").replace("%w", "%s") % (label, e))
         for n, rr in enumerate(routes):
